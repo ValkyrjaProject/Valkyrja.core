@@ -48,6 +48,9 @@ namespace Valkyrja.entities
 		[DatabaseGenerated(DatabaseGeneratedOption.None)]
 		public guid Id{ get; set; } = 0;
 
+		[Column("moderation_ban_pm", TypeName = "text")]
+		public string moderation_ban_pm{ get; set; } = "Hello!\nI regret to inform you, that you have been **banned {0} on the {1} server** for the following reason:\n{2}";
+
 		[Column("moderation_ban_done", TypeName = "text")]
 		public string moderation_ban_done{ get; set; } = "<|>_\\*fires them railguns at {0}*_  Ò_Ó<|>_\\*PewPewPew!!*_\nRIP {0}<|>";
 
