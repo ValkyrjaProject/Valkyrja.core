@@ -98,12 +98,34 @@ namespace Valkyrja.entities
 				}
 			}
 
+			ReloadServerData(dbContext);
+			await RebuildAlertRegexes();
+			await SetupMuteRole();
+			ReloadLocalisation(dbContext);
+		}
+
+		/// <summary> Reload the per-server data stored outside of the server_config table (custom commands, aliases, roles, channels, ...) </summary>
+		private void ReloadServerData(ServerContext dbContext)
+		{
+			ReloadCustomCommands(dbContext);
+			ReloadRoles(dbContext);
+			ReloadReactionRoles(dbContext);
+			ReloadChannels(dbContext);
+		}
+
+		/// <summary> Reload custom commands and aliases. </summary>
+		public void ReloadCustomCommands(ServerContext dbContext)
+		{
 			this.CustomCommands?.Clear();
 			this.CustomCommands = dbContext.CustomCommands.AsQueryable().Where(c => c.ServerId == this.Id).ToDictionary(c => c.CommandId.ToLower());
 
 			this.CustomAliases?.Clear();
 			this.CustomAliases = dbContext.CustomAliases.AsQueryable().Where(c => c.ServerId == this.Id).ToDictionary(c => c.Alias.ToLower());
+		}
 
+		/// <summary> Reload role configuration and category member roles. </summary>
+		public void ReloadRoles(ServerContext dbContext)
+		{
 			this.Roles?.Clear();
 			this.Roles = dbContext.Roles.AsQueryable().Where(c => c.ServerId == this.Id).ToDictionary(c => c.RoleId);
 
@@ -112,19 +134,31 @@ namespace Valkyrja.entities
 
 			this.CategoryMemberRoles?.Clear();
 			this.CategoryMemberRoles = dbContext.CategoryMemberRoles.AsQueryable().Where(c => c.ServerId == this.Id).ToList();
+		}
 
+		/// <summary> Reload reaction assigned roles. </summary>
+		public void ReloadReactionRoles(ServerContext dbContext)
+		{
 			this.ReactionRolesLock.Wait();
 			{
 				this.ReactionAssignedRoles?.Clear();
 				this.ReactionAssignedRoles = dbContext.ReactionAssignedRoles.AsQueryable().Where(c => c.ServerId == this.Id).ToList();
 			}
 			this.ReactionRolesLock.Release();
+		}
 
+		/// <summary> Reload ignored, auto-announce and media-only channels. </summary>
+		public void ReloadChannels(ServerContext dbContext)
+		{
 			List<ChannelConfig> channels = dbContext.Channels.AsQueryable().Where(c => c.ServerId == this.Id).ToList();
 			this.IgnoredChannels = channels.Where(c => c.Ignored).Select(c => c.ChannelId).ToList();
 			this.AutoAnnounceChannels = channels.Where(c => c.AutoAnnounce).Select(c => c.ChannelId).ToList();
 			this.MediaOnlyChannels = channels.Where(c => c.MediaOnly).Select(c => c.ChannelId).ToList();
+		}
 
+		/// <summary> Compile the alert and delete-alert regular expressions from the current Config. </summary>
+		public async Task RebuildAlertRegexes()
+		{
 			if( !string.IsNullOrWhiteSpace(this.Config.LogAlertRegex) && this.Config.AlertChannelId != 0 )
 			{
 				try
@@ -168,6 +202,14 @@ namespace Valkyrja.entities
 			{
 				this.DeleteAlertRegex = null;
 			}
+		}
+
+		/// <summary> Configure channel permission overwrites for the muted role. </summary>
+		/// <param name="retry"> Retry even if a previous attempt failed due to missing permissions. </param>
+		public async Task SetupMuteRole(bool retry = false)
+		{
+			if( retry )
+				this.IgnoreMuteSetup = false;
 
 			SocketRole role;
 			if( !this.IgnoreMuteSetup && this.Config.MuteRoleId != 0 && (role = this.Guild?.GetRole(this.Config.MuteRoleId)) != null && (this.Guild?.CurrentUser?.GuildPermissions.ManageChannels ?? false) )
@@ -183,7 +225,7 @@ namespace Valkyrja.entities
 
 					try
 					{
-						channel.AddPermissionOverwriteAsync(role, new OverwritePermissions(sendMessages: PermValue.Deny, addReactions: PermValue.Deny, createPublicThreads: PermValue.Deny, createPrivateThreads: PermValue.Deny, sendMessagesInThreads: PermValue.Deny)).GetAwaiter().GetResult();
+						await channel.AddPermissionOverwriteAsync(role, new OverwritePermissions(sendMessages: PermValue.Deny, addReactions: PermValue.Deny, createPublicThreads: PermValue.Deny, createPrivateThreads: PermValue.Deny, sendMessagesInThreads: PermValue.Deny));
 					}
 					catch( HttpException e )
 					{
@@ -193,11 +235,15 @@ namespace Valkyrja.entities
 					}
 					catch( Exception e )
 					{
-						await this.Client.LogException(e, "ReloadConfig - muted role channel permissions", this.Id);
+						await this.Client.LogException(e, "SetupMuteRole - muted role channel permissions", this.Id);
 					}
 				}
 			}
+		}
 
+		/// <summary> Load the custom localisation, or the defaults if it is not enabled. </summary>
+		public void ReloadLocalisation(ServerContext dbContext)
+		{
 			if( this.Config.LocalisationId == 0 )
 			{
 				this.Localisation = new Localisation();

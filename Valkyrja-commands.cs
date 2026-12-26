@@ -60,7 +60,10 @@ namespace Valkyrja.core
 			{
 				SlashCommandBuilder pingCommand = new SlashCommandBuilder().WithName("ping").WithDescription("Verify basic functionality.")
 					.WithNameLocalizations(new Dictionary<string, string>()).WithDescriptionLocalizations(new Dictionary<string, string>()); //D.NET bug #2453
-				await this.DiscordClient.CreateGlobalApplicationCommandAsync(pingCommand.Build());
+				await this.DiscordClient.BulkOverwriteGlobalApplicationCommandsAsync(new ApplicationCommandProperties[]{
+					pingCommand.Build(),
+					BuildConfigCommand().Build()
+				});
 			}
 			catch( Exception e )
 			{
@@ -70,10 +73,25 @@ namespace Valkyrja.core
 
 		private async Task ExecuteSlashCommand(SocketSlashCommand command)
 		{
-			if( command.CommandName == "ping" && command.GuildId.HasValue && this.Servers.ContainsKey(command.GuildId.Value) )
+			try
 			{
-				TimeSpan time = DateTime.UtcNow - Utils.GetTimeFromId(command.Id);
-				await command.RespondAsync(GetStatusString(time, this.Servers[command.GuildId.Value]), ephemeral: true);
+				switch( command.CommandName )
+				{
+					case "ping":
+						if( command.GuildId.HasValue && this.Servers.ContainsKey(command.GuildId.Value) )
+						{
+							TimeSpan time = DateTime.UtcNow - Utils.GetTimeFromId(command.Id);
+							await command.RespondAsync(GetStatusString(time, this.Servers[command.GuildId.Value]), ephemeral: true);
+						}
+						break;
+					case ConfigCommandName:
+						await HandleConfigCommand(command);
+						break;
+				}
+			}
+			catch( Exception e )
+			{
+				await LogException(e, $"ExecuteSlashCommand - {command.CommandName}", command.GuildId ?? 0);
 			}
 		}
 

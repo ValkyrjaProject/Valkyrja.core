@@ -200,6 +200,8 @@ namespace Valkyrja.core
 			this.DiscordClient.Ready += OnReady;
 			this.DiscordClient.Disconnected += OnDisconnected;
 			this.DiscordClient.SlashCommandExecuted += ExecuteSlashCommand; //TODO move to Events should there be actual use of it.
+			this.DiscordClient.AutocompleteExecuted += HandleConfigAutocomplete;
+			this.DiscordClient.ModalSubmitted += HandleConfigModal;
 			this.Events = new Events(this.DiscordClient, this);
 			this.Events.MessageReceived += OnMessageReceived;
 			this.Events.MessageUpdated += OnMessageUpdated;
