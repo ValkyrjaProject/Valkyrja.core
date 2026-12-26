@@ -54,21 +54,28 @@ namespace Valkyrja.core
 				await SendRawMessageToChannel(channel, responseString);
 		}
 
-		private async Task InitSlashCommands()
+		private Task InitSlashCommands()
 		{
-			try
-			{
-				SlashCommandBuilder pingCommand = new SlashCommandBuilder().WithName("ping").WithDescription("Verify basic functionality.")
-					.WithNameLocalizations(new Dictionary<string, string>()).WithDescriptionLocalizations(new Dictionary<string, string>()); //D.NET bug #2453
-				await this.DiscordClient.BulkOverwriteGlobalApplicationCommandsAsync(new ApplicationCommandProperties[]{
-					pingCommand.Build(),
-					BuildConfigCommand().Build()
-				});
-			}
-			catch( Exception e )
-			{
-				await LogException(e, "InitSlashCommands");
-			}
+			// Global commands are application-wide - registering them from every shard at once only hits the shared rate limit.
+			if( this.CurrentShard.Id != 1 )
+				return Task.CompletedTask;
+
+			Task.Run(async () => {
+				try
+				{
+					SlashCommandBuilder pingCommand = new SlashCommandBuilder().WithName("ping").WithDescription("Verify basic functionality.")
+						.WithNameLocalizations(new Dictionary<string, string>()).WithDescriptionLocalizations(new Dictionary<string, string>()); //D.NET bug #2453
+					await this.DiscordClient.BulkOverwriteGlobalApplicationCommandsAsync(new ApplicationCommandProperties[]{
+						pingCommand.Build(),
+						BuildConfigCommand().Build()
+					}, new RequestOptions{ Timeout = (int)TimeSpan.FromMinutes(5).TotalMilliseconds, RetryMode = RetryMode.AlwaysRetry });
+				}
+				catch( Exception e )
+				{
+					await LogException(e, "InitSlashCommands");
+				}
+			});
+			return Task.CompletedTask;
 		}
 
 		private async Task ExecuteSlashCommand(SocketSlashCommand command)
