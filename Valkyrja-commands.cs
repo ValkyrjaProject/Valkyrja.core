@@ -54,6 +54,8 @@ namespace Valkyrja.core
 				await SendRawMessageToChannel(channel, responseString);
 		}
 
+		private const string InviteUrl = "https://discordapp.com/oauth2/authorize?&client_id=278834060053446666&scope=bot&permissions=289795327";
+
 		private Task InitSlashCommands()
 		{
 			// Global commands are application-wide - registering them from every shard at once only hits the shared rate limit.
@@ -65,8 +67,11 @@ namespace Valkyrja.core
 				{
 					SlashCommandBuilder pingCommand = new SlashCommandBuilder().WithName("ping").WithDescription("Verify basic functionality.")
 						.WithNameLocalizations(new Dictionary<string, string>()).WithDescriptionLocalizations(new Dictionary<string, string>()); //D.NET bug #2453
+					SlashCommandBuilder inviteCommand = new SlashCommandBuilder().WithName("invite").WithDescription("Get the link to invite Valkyrja to your server.")
+						.WithNameLocalizations(new Dictionary<string, string>()).WithDescriptionLocalizations(new Dictionary<string, string>()); //D.NET bug #2453
 					await this.DiscordClient.BulkOverwriteGlobalApplicationCommandsAsync(new ApplicationCommandProperties[]{
 						pingCommand.Build(),
+						inviteCommand.Build(),
 						BuildConfigCommand().Build()
 					}, new RequestOptions{ Timeout = (int)TimeSpan.FromMinutes(5).TotalMilliseconds, RetryMode = RetryMode.AlwaysRetry });
 				}
@@ -90,6 +95,9 @@ namespace Valkyrja.core
 							TimeSpan time = DateTime.UtcNow - Utils.GetTimeFromId(command.Id);
 							await command.RespondAsync(GetStatusString(time, this.Servers[command.GuildId.Value]), ephemeral: true);
 						}
+						break;
+					case "invite":
+						await command.RespondAsync(InviteUrl, ephemeral: true);
 						break;
 					case ConfigCommandName:
 						await HandleConfigCommand(command);
