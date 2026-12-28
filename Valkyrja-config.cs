@@ -426,9 +426,9 @@ namespace Valkyrja.core
 			switch( subcommand.Name )
 			{
 				case "show":
-					await command.DeferAsync(ephemeral: true);
+					await command.DeferAsync(ephemeral: false);
 					foreach( Embed embed in BuildConfigEmbeds(server, group.Name) )
-						await command.FollowupAsync(embed: embed, ephemeral: true, allowedMentions: AllowedMentions.None);
+						await command.FollowupAsync(embed: embed, ephemeral: false, allowedMentions: AllowedMentions.None);
 					return;
 				case "set":
 				case "reset":
@@ -473,9 +473,9 @@ namespace Valkyrja.core
 				}
 			}
 
-			await command.DeferAsync(ephemeral: true);
+			await command.DeferAsync(ephemeral: false);
 			string response = await ApplyConfigValue(server, setting, newValue);
-			await command.FollowupAsync(response, ephemeral: true, allowedMentions: AllowedMentions.None);
+			await command.FollowupAsync(response, ephemeral: false, allowedMentions: AllowedMentions.None);
 		}
 
 		private async Task HandleConfigAutocomplete(SocketAutocompleteInteraction interaction)
