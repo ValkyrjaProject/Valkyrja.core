@@ -124,34 +124,77 @@ namespace Valkyrja.core
 				return;
 			}
 
-			await command.DeferAsync(ephemeral: true);
-
 			if( subcommand == "show" )
 			{
+				await command.DeferAsync(ephemeral: true);
 				foreach( Embed embed in BuildConfigListEmbeds(server, group) )
 					await command.FollowupAsync(embed: embed, ephemeral: true, allowedMentions: AllowedMentions.None);
 				return;
 			}
 
-			string response;
-			try
+			// Role changes are visible to everyone, errors and other groups only to the user.
+			bool publicChanges = group == "roles";
+			if( !publicChanges )
+				await command.DeferAsync(ephemeral: true);
+
+			Task<ConfigReply> work = Task.Run(async () => {
+				try
+				{
+					using ServerContext dbContext = ServerContext.Create(this.DbConnectionString);
+					return group switch {
+						"roles" => ConfigureRole(server, dbContext, subcommand, args),
+						"channels" => ConfigureChannel(server, dbContext, subcommand, args),
+						"custom-commands" => RemoveCustomCommand(server, dbContext, args),
+						"profiles" => ConfigureProfileOption(server, dbContext, subcommand, args),
+						_ => "Unknown command."
+					};
+				}
+				catch( Exception e )
+				{
+					await LogException(e, $"/config {group} {subcommand}", server.Id);
+					return "Something went wrong while saving the configuration, please try again later.";
+				}
+			});
+
+			if( !publicChanges )
 			{
-				using ServerContext dbContext = ServerContext.Create(this.DbConnectionString);
-				response = group switch {
-					"roles" => ConfigureRole(server, dbContext, subcommand, args),
-					"channels" => ConfigureChannel(server, dbContext, subcommand, args),
-					"custom-commands" => RemoveCustomCommand(server, dbContext, args),
-					"profiles" => ConfigureProfileOption(server, dbContext, subcommand, args),
-					_ => "Unknown command."
-				};
-			}
-			catch( Exception e )
-			{
-				await LogException(e, $"/config {group} {subcommand}", server.Id);
-				response = "Something went wrong while saving the configuration, please try again later.";
+				await command.FollowupAsync((await work).Text, ephemeral: true, allowedMentions: AllowedMentions.None);
+				return;
 			}
 
-			await command.FollowupAsync(response, ephemeral: true, allowedMentions: AllowedMentions.None);
+			// The visibility of a deferred response can't be changed later, so respond directly if the change is quick enough (Discord allows 3 seconds).
+			if( await Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(2))) == work )
+			{
+				ConfigReply reply = await work;
+				await command.RespondAsync(reply.Text, ephemeral: !reply.Changed, allowedMentions: AllowedMentions.None);
+				return;
+			}
+
+			await command.DeferAsync(ephemeral: true);
+			ConfigReply slowReply = await work;
+			if( !slowReply.Changed )
+			{
+				await command.FollowupAsync(slowReply.Text, ephemeral: true, allowedMentions: AllowedMentions.None);
+				return;
+			}
+			await command.ModifyOriginalResponseAsync(m => m.Content = "Saved.");
+			await command.FollowupAsync(slowReply.Text, ephemeral: false, allowedMentions: AllowedMentions.None);
+		}
+
+		/// <summary> Text of a /config reply; Changed replies are shown to everyone where enabled, the rest (errors, no change) only to the user. </summary>
+		private readonly struct ConfigReply
+		{
+			public readonly string Text;
+			public readonly bool Changed;
+
+			public ConfigReply(string text, bool changed)
+			{
+				this.Text = text;
+				this.Changed = changed;
+			}
+
+			public static ConfigReply Done(string text) => new ConfigReply(text, true);
+			public static implicit operator ConfigReply(string error) => new ConfigReply(error, false);
 		}
 
 		private static T GetArg<T>(Dictionary<string, object> args, string name, T defaultValue = default)
@@ -172,7 +215,7 @@ namespace Valkyrja.core
 
 // Roles
 
-		private static string ConfigureRole(Server server, ServerContext dbContext, string subcommand, Dictionary<string, object> args)
+		private static ConfigReply ConfigureRole(Server server, ServerContext dbContext, string subcommand, Dictionary<string, object> args)
 		{
 			switch( subcommand )
 			{
@@ -201,7 +244,7 @@ namespace Valkyrja.core
 				dbContext.Roles.Remove(roleConfig);
 				dbContext.SaveChanges();
 				server.ReloadRoles(dbContext);
-				return $"All configuration of <@&{role.Id}> was removed.";
+				return ConfigReply.Done($"All configuration of <@&{role.Id}> was removed.");
 			}
 
 			if( roleConfig == null )
@@ -262,7 +305,7 @@ namespace Valkyrja.core
 
 			dbContext.SaveChanges();
 			server.ReloadRoles(dbContext);
-			return $"<@&{role.Id}> {change}" + (needsAssign ? RoleAssignWarning(server, role) : "");
+			return ConfigReply.Done($"<@&{role.Id}> {change}" + (needsAssign ? RoleAssignWarning(server, role) : ""));
 		}
 
 		private enum RolePersistenceMode
@@ -341,7 +384,7 @@ namespace Valkyrja.core
 		}
 
 		/// <summary> Same persistence change as !promote / !demote make, without touching the member's current roles. </summary>
-		private static string SetUserPersistence(Server server, ServerContext dbContext, Dictionary<string, object> args, bool promote)
+		private static ConfigReply SetUserPersistence(Server server, ServerContext dbContext, Dictionary<string, object> args, bool promote)
 		{
 			IUser user = GetArg<IUser>(args, "user");
 			IRole role = GetArg<IRole>(args, "role");
@@ -376,10 +419,10 @@ namespace Valkyrja.core
 				string roleCommand = server.Config.CommandPrefix + (promote ? "promote" : "demote");
 				response += $"\n_Their current roles were not changed, use `{roleCommand}` for that._";
 			}
-			return response;
+			return new ConfigReply(response, wasAllowed != promote);
 		}
 
-		private static string SetRoleGroup(Server server, ServerContext dbContext, Dictionary<string, object> args)
+		private static ConfigReply SetRoleGroup(Server server, ServerContext dbContext, Dictionary<string, object> args)
 		{
 			long groupId = GetArg<long>(args, "group");
 			if( groupId < 1 )
@@ -405,11 +448,11 @@ namespace Valkyrja.core
 
 			dbContext.SaveChanges();
 			string limitString = group.RoleLimit == 0 ? "any number of roles" : $"up to {group.RoleLimit} role{(group.RoleLimit == 1 ? "" : "s")}";
-			return $"Role group `{groupId}` _{(string.IsNullOrEmpty(group.Name) ? "(no name)" : group.Name)}_ {(created ? "created" : "updated")} - members can have {limitString} from it." +
-			       (created ? "\n_Add public roles to it with `/config roles public-group`._" : "");
+			return ConfigReply.Done($"Role group `{groupId}` _{(string.IsNullOrEmpty(group.Name) ? "(no name)" : group.Name)}_ {(created ? "created" : "updated")} - members can have {limitString} from it." +
+			       (created ? "\n_Add public roles to it with `/config roles public-group`._" : ""));
 		}
 
-		private static string RemoveRoleGroup(Server server, ServerContext dbContext, Dictionary<string, object> args)
+		private static ConfigReply RemoveRoleGroup(Server server, ServerContext dbContext, Dictionary<string, object> args)
 		{
 			long groupId = GetArg<long>(args, "group");
 			RoleGroupConfig group = dbContext.PublicRoleGroups.AsQueryable().FirstOrDefault(g => g.ServerId == server.Id && g.GroupId == groupId);
@@ -420,11 +463,11 @@ namespace Valkyrja.core
 			dbContext.SaveChanges();
 
 			int roleCount = dbContext.Roles.AsQueryable().Count(r => r.ServerId == server.Id && r.PublicRoleGroupId == groupId);
-			return $"Role group `{groupId}` was removed." +
-			       (roleCount > 0 ? $"\n_{roleCount} role{(roleCount == 1 ? " is" : "s are")} still in this group and will behave as a group with limit 1 - move them with `/config roles public-group`._" : "");
+			return ConfigReply.Done($"Role group `{groupId}` was removed." +
+			       (roleCount > 0 ? $"\n_{roleCount} role{(roleCount == 1 ? " is" : "s are")} still in this group and will behave as a group with limit 1 - move them with `/config roles public-group`._" : ""));
 		}
 
-		private static string AddReactionRole(Server server, ServerContext dbContext, Dictionary<string, object> args)
+		private static ConfigReply AddReactionRole(Server server, ServerContext dbContext, Dictionary<string, object> args)
 		{
 			if( !guid.TryParse(GetArg<string>(args, "message-id", "").Trim(), out guid messageId) || messageId == 0 )
 				return "Invalid message ID - enable developer mode in Discord, then right-click the message and Copy Message ID.";
@@ -459,10 +502,10 @@ namespace Valkyrja.core
 
 			dbContext.SaveChanges();
 			server.ReloadReactionRoles(dbContext);
-			return $"Reacting with {emoji} on message `{messageId}` now assigns <@&{role.Id}>.{replaced}\n_Add the reaction to the message yourself, so that members can click it._" + RoleAssignWarning(server, role);
+			return ConfigReply.Done($"Reacting with {emoji} on message `{messageId}` now assigns <@&{role.Id}>.{replaced}\n_Add the reaction to the message yourself, so that members can click it._" + RoleAssignWarning(server, role));
 		}
 
-		private static string RemoveReactionRole(Server server, ServerContext dbContext, Dictionary<string, object> args)
+		private static ConfigReply RemoveReactionRole(Server server, ServerContext dbContext, Dictionary<string, object> args)
 		{
 			IRole role = GetArg<IRole>(args, "role");
 			ReactionAssignedRole reactionRole = role == null ? null : dbContext.ReactionAssignedRoles.AsQueryable().FirstOrDefault(r => r.ServerId == server.Id && r.RoleId == role.Id);
@@ -472,7 +515,7 @@ namespace Valkyrja.core
 			dbContext.ReactionAssignedRoles.Remove(reactionRole);
 			dbContext.SaveChanges();
 			server.ReloadReactionRoles(dbContext);
-			return $"<@&{role.Id}> is no longer assigned by the {reactionRole.Emoji} reaction on message `{reactionRole.MessageId}`.";
+			return ConfigReply.Done($"<@&{role.Id}> is no longer assigned by the {reactionRole.Emoji} reaction on message `{reactionRole.MessageId}`.");
 		}
 
 // Channels
