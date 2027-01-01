@@ -70,6 +70,10 @@ namespace Valkyrja.core
 						.AddChoice("Off", (int)RolePersistenceMode.Off)
 						.AddChoice("Persistent - give it back to members who had it", (int)RolePersistenceMode.Persistent)
 						.AddChoice("Inverse - give it to everyone unless it was taken away", (int)RolePersistenceMode.Inverse)))
+				.AddOption(Sub("persistence-promote", "Give a persistent role back on rejoin, or allow an inverse one - even for non-members.")
+					.AddOption(Option("user", ApplicationCommandOptionType.User, "The user, or their ID if they are not in the server.")).AddOption(RoleOption()))
+				.AddOption(Sub("persistence-demote", "Don't give a persistent role back, or deny an inverse one - even for non-members.")
+					.AddOption(Option("user", ApplicationCommandOptionType.User, "The user, or their ID if they are not in the server.")).AddOption(RoleOption()))
 				.AddOption(Sub("exp-level", "Assign this role at an experience level.").AddOption(RoleOption())
 					.AddOption(Option("level", ApplicationCommandOptionType.Integer, "Level, 0 to disable.").WithMinValue(0)))
 				.AddOption(Sub("remove", "Remove all configuration of a role.").AddOption(RoleOption()))
@@ -180,6 +184,9 @@ namespace Valkyrja.core
 					return AddReactionRole(server, dbContext, args);
 				case "reaction-remove":
 					return RemoveReactionRole(server, dbContext, args);
+				case "persistence-promote":
+				case "persistence-demote":
+					return SetUserPersistence(server, dbContext, args, subcommand == "persistence-promote");
 			}
 
 			IRole role = GetArg<IRole>(args, "role");
@@ -331,6 +338,45 @@ namespace Valkyrja.core
 
 			change = $"is now persistent - members who leave with it will get it back when they rejoin ({memberIds.Count} current members remembered). `promote` and `demote` keep it up to date";
 			return null;
+		}
+
+		/// <summary> Same persistence change as !promote / !demote make, without touching the member's current roles. </summary>
+		private static string SetUserPersistence(Server server, ServerContext dbContext, Dictionary<string, object> args, bool promote)
+		{
+			IUser user = GetArg<IUser>(args, "user");
+			IRole role = GetArg<IRole>(args, "role");
+			if( user == null )
+				return "User not found.";
+			if( role == null || role.Id == server.Id || role.Guild.Id != server.Id )
+				return "Please pick a role other than @everyone.";
+
+			RoleConfig roleConfig = dbContext.Roles.AsQueryable().FirstOrDefault(r => r.ServerId == server.Id && r.RoleId == role.Id);
+			if( roleConfig == null || roleConfig.PersistenceUserFlag <= 0 )
+				return $"<@&{role.Id}> is not persistent, set it up with `/config roles persistence` first.";
+
+			UserData userData = dbContext.GetOrAddUser(server.Id, user.Id);
+			bool wasAllowed = userData.IsAllowedRole(roleConfig);
+			if( promote )
+				userData.AssignPersistence(roleConfig);
+			else
+				userData.RemovePersistence(roleConfig);
+			dbContext.SaveChanges();
+
+			string state = (roleConfig.InversePersistence, promote) switch {
+				(false, true) => "will get it back when they rejoin",
+				(false, false) => "will not get it back when they rejoin",
+				(true, true) => "is allowed to have it again and will get it when they join",
+				(true, false) => "is denied it and will not get it when they join"
+			};
+			string response = $"<@{user.Id}> {state} - <@&{role.Id}>" + (wasAllowed == promote ? " _(no change)_" : "");
+
+			SocketGuildUser member = server.Guild.GetUser(user.Id);
+			if( member != null && member.Roles.Any(r => r.Id == role.Id) != promote )
+			{
+				string roleCommand = server.Config.CommandPrefix + (promote ? "promote" : "demote");
+				response += $"\n_Their current roles were not changed, use `{roleCommand}` for that._";
+			}
+			return response;
 		}
 
 		private static string SetRoleGroup(Server server, ServerContext dbContext, Dictionary<string, object> args)
