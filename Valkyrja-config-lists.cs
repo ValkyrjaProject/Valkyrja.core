@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Discord;
 using Discord.WebSocket;
+using Microsoft.EntityFrameworkCore;
 using Valkyrja.entities;
 
 using guid = System.UInt64;
@@ -64,6 +65,11 @@ namespace Valkyrja.core
 				.AddOption(Sub("public-group", "Put a public role into a role group.").AddOption(RoleOption()).AddOption(GroupOption("Role group, 0 to remove it from its group.")))
 				.AddOption(Sub("antispam-ignore", "Antispam ignores members of this role.").AddOption(RoleOption())
 					.AddOption(Option("enabled", ApplicationCommandOptionType.Boolean, "Ignore this role?")))
+				.AddOption(Sub("persistence", "Keep this role when members leave and rejoin.").AddOption(RoleOption())
+					.AddOption(Option("mode", ApplicationCommandOptionType.Integer, "Persistence mode.")
+						.AddChoice("Off", (int)RolePersistenceMode.Off)
+						.AddChoice("Persistent - give it back to members who had it", (int)RolePersistenceMode.Persistent)
+						.AddChoice("Inverse - give it to everyone unless it was taken away", (int)RolePersistenceMode.Inverse)))
 				.AddOption(Sub("exp-level", "Assign this role at an experience level.").AddOption(RoleOption())
 					.AddOption(Option("level", ApplicationCommandOptionType.Integer, "Level, 0 to disable.").WithMinValue(0)))
 				.AddOption(Sub("remove", "Remove all configuration of a role.").AddOption(RoleOption()))
@@ -226,6 +232,15 @@ namespace Valkyrja.core
 					roleConfig.AntispamIgnored = GetArg<bool>(args, "enabled");
 					change = roleConfig.AntispamIgnored ? "is now ignored by antispam" : "is no longer ignored by antispam";
 					break;
+				case "persistence":
+					RolePersistenceMode mode = (RolePersistenceMode)GetArg<long>(args, "mode");
+					if( !Enum.IsDefined(mode) )
+						return "Unknown persistence mode.";
+					string error = SetRolePersistence(server, dbContext, role, roleConfig, mode, out change);
+					if( error != null )
+						return error;
+					needsAssign = mode != RolePersistenceMode.Off;
+					break;
 				case "exp-level":
 					long expLevel = GetArg<long>(args, "level");
 					if( expLevel < 0 )
@@ -241,6 +256,81 @@ namespace Valkyrja.core
 			dbContext.SaveChanges();
 			server.ReloadRoles(dbContext);
 			return $"<@&{role.Id}> {change}" + (needsAssign ? RoleAssignWarning(server, role) : "");
+		}
+
+		private enum RolePersistenceMode
+		{
+			Off = 0,
+			Persistent = 1,
+			Inverse = 2
+		}
+
+		/// <summary> Persistence flags are bit indices into UserData.PersistenceFlags, unique per server. 0 means disabled.
+		/// UserData shifts an Int32, so only 1-30 are safe to use. </summary>
+		private const int MaxPersistenceFlag = 30;
+
+		/// <returns>Error message, or null on success.</returns>
+		private static string SetRolePersistence(Server server, ServerContext dbContext, IRole role, RoleConfig roleConfig, RolePersistenceMode mode, out string change)
+		{
+			change = null;
+			bool inverse = mode == RolePersistenceMode.Inverse;
+
+			if( mode == RolePersistenceMode.Off )
+			{
+				roleConfig.PersistenceUserFlag = 0;
+				roleConfig.InversePersistence = false;
+				change = "is no longer persistent";
+				return null;
+			}
+
+			// Allocate a new flag, or start over when the mode changes - the meaning of the users' bit flips between the modes.
+			if( roleConfig.PersistenceUserFlag <= 0 || roleConfig.PersistenceUserFlag > MaxPersistenceFlag || roleConfig.InversePersistence != inverse )
+			{
+				if( roleConfig.PersistenceUserFlag <= 0 || roleConfig.PersistenceUserFlag > MaxPersistenceFlag )
+				{
+					HashSet<long> usedFlags = dbContext.Roles.AsQueryable()
+						.Where(r => r.ServerId == server.Id && r.RoleId != role.Id && r.PersistenceUserFlag > 0)
+						.Select(r => r.PersistenceUserFlag).ToHashSet();
+					long flag = Enumerable.Range(1, MaxPersistenceFlag).Select(f => (long)f).FirstOrDefault(f => !usedFlags.Contains(f));
+					if( flag == 0 )
+						return $"There can be at most {MaxPersistenceFlag} persistent roles, turn persistence off for another role first.";
+					roleConfig.PersistenceUserFlag = flag;
+				}
+
+				// Clear leftovers of a previous role that used this flag, or of the previous mode.
+				Int64 clearBit = 1 << (int)roleConfig.PersistenceUserFlag;
+				dbContext.UserDatabase.AsQueryable()
+					.Where(u => u.ServerId == server.Id && (u.PersistenceFlags & clearBit) != 0)
+					.ExecuteUpdate(u => u.SetProperty(d => d.PersistenceFlags, d => d.PersistenceFlags & ~clearBit));
+				roleConfig.InversePersistence = inverse;
+			}
+
+			if( inverse )
+			{
+				change = "is now inversely persistent - it will be given to everyone who joins, except those who had it taken away with `demote` or `unverify`";
+				return null;
+			}
+
+			// Remember the members who have the role right now, so that they get it back.
+			List<guid> memberIds = server.Guild.GetRole(role.Id)?.Members.Select(m => m.Id).ToList() ?? new List<guid>();
+			foreach( guid[] chunk in memberIds.Chunk(1000) )
+			{
+				Dictionary<guid, UserData> existing = dbContext.UserDatabase.AsQueryable()
+					.Where(u => u.ServerId == server.Id && chunk.Contains(u.UserId))
+					.ToDictionary(u => u.UserId);
+				foreach( guid userId in chunk )
+				{
+					if( !existing.TryGetValue(userId, out UserData userData) )
+					{
+						userData = new UserData(){ServerId = server.Id, UserId = userId};
+						dbContext.UserDatabase.Add(userData);
+					}
+					userData.AssignPersistence(roleConfig);
+				}
+			}
+
+			change = $"is now persistent - members who leave with it will get it back when they rejoin ({memberIds.Count} current members remembered). `promote` and `demote` keep it up to date";
+			return null;
 		}
 
 		private static string SetRoleGroup(Server server, ServerContext dbContext, Dictionary<string, object> args)
@@ -580,7 +670,7 @@ namespace Valkyrja.core
 			{
 				case "roles":
 					sections.Add(("Roles", server.Roles.Values
-						.Where(r => r.PermissionLevel != RolePermissionLevel.None || r.PublicRoleGroupId != 0 || r.AntispamIgnored || r.ExpLevel != 0)
+						.Where(r => r.PermissionLevel != RolePermissionLevel.None || r.PublicRoleGroupId != 0 || r.AntispamIgnored || r.ExpLevel != 0 || r.PersistenceUserFlag > 0)
 						.OrderByDescending(r => r.PermissionLevel).ThenBy(r => r.PublicRoleGroupId).ThenBy(r => r.ExpLevel)
 						.Select(r => {
 							List<string> flags = new List<string>();
@@ -592,6 +682,8 @@ namespace Valkyrja.core
 								flags.Add($"level {r.ExpLevel}");
 							if( r.AntispamIgnored )
 								flags.Add("antispam ignored");
+							if( r.PersistenceUserFlag > 0 )
+								flags.Add(r.InversePersistence ? "inverse persistence" : "persistent");
 							string roleName = server.Guild.GetRole(r.RoleId) != null ? $"<@&{r.RoleId}>" : $"_deleted role_ `{r.RoleId}`";
 							return $"{roleName} · {string.Join(" · ", flags)}";
 						}).ToList()));
